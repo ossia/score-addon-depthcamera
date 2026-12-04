@@ -46,7 +46,7 @@ jobs:
             flags: "-DSCORE_DEPTHCAM_FREENECT2_OPENCL=ON"
 
           - name: "macOS (arm64)"
-            os: macos-15
+            os: xcode-27
             arch: darwin-aarch64
             # No Azure Kinect: Microsoft never released an SDK for macOS, so the
             # backend would build and then find nothing to load. No Oak either:
@@ -68,7 +68,7 @@ jobs:
             flags: "-DSCORE_DEPTHCAM_BUILD_K4A=OFF -DSCORE_DEPTHCAM_FREENECT2_OPENCL=ON"
 
           - name: "macOS (x86_64)"
-            os: macos-15-intel
+            os: xcode-27
             arch: darwin-x86_64
             expect: "orbbec freenect freenect2 realsense oak depthai"
             flags: "-DCMAKE_OSX_ARCHITECTURES=x86_64 -DSCORE_DEPTHCAM_FREENECT2_OPENCL=ON"
@@ -114,14 +114,26 @@ jobs:
           sudo apt-get install -y ninja-build \
             libusb-1.0-0-dev libudev-dev libturbojpeg0-dev ocl-icd-opencl-dev
 
-      # No libusb, and no libjpeg-turbo. Off Linux neither is a system library,
-      # and Homebrew's leave an absolute path in the shipped binary that only
-      # exists on the machine that built it. Both come from the copies the
-      # OrbbecSDK vendors instead -- see the libusb section of
-      # Backends/CMakeLists.txt.
-      - name: Install dependencies (macOS)
+      # Ninja and CMake run natively; all target libraries come from the SDK
+      # or the vendored sources, never from the runner's ARM Homebrew prefix.
+      - name: Select macOS build target
         if: runner.os == 'macOS'
-        run: brew install ninja
+        env:
+          PACKAGE_ARCH: ${{ matrix.config.arch }}
+        run: |
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+          if [[ "$PACKAGE_ARCH" == darwin-x86_64 ]]; then
+            arch -x86_64 /usr/bin/true
+            # SDKs inspect both CMAKE_SYSTEM_PROCESSOR and the compiler's
+            # -dumpmachine, neither of which follows CMAKE_OSX_ARCHITECTURES.
+            echo "CMAKE_APPLE_SILICON_PROCESSOR=x86_64" >> "$GITHUB_ENV"
+            for tool in clang clang++; do
+              ln -s "$(xcrun --find "$tool")" "$RUNNER_TEMP/x86_64-apple-darwin-$tool"
+            done
+            echo "CC=$RUNNER_TEMP/x86_64-apple-darwin-clang" >> "$GITHUB_ENV"
+            echo "CXX=$RUNNER_TEMP/x86_64-apple-darwin-clang++" >> "$GITHUB_ENV"
+          fi
 
       - name: Install dependencies (Windows)
         if: runner.os == 'Windows'
@@ -151,6 +163,19 @@ jobs:
         run: |
           Deployment/CheckPackage.sh \
             build/depth-camera-stage/depth-camera "${{ matrix.config.expect }}"
+
+      - name: Check macOS package architecture
+        if: runner.os == 'macOS'
+        env:
+          PACKAGE_ARCH: ${{ matrix.config.arch }}
+        run: |
+          stage=build/depth-camera-stage/depth-camera
+          jq -e --arg arch "$PACKAGE_ARCH" '.architecture == $arch' "$stage/package.json"
+          cpu=${PACKAGE_ARCH#darwin-}
+          [[ "$cpu" != aarch64 ]] || cpu=arm64
+          while IFS= read -r -d '' lib; do
+            lipo "$lib" -verify_arch "$cpu"
+          done < <(find "$stage" -name '*.dylib' -print0)
 
       # depthai-core is linked into its backend statically, with a dependency
       # closure resolved at build time: load the staged module and enumerate,
