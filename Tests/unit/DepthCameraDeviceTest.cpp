@@ -132,9 +132,9 @@ TEST_CASE("A depth camera device in a document", "[depthcam][device]")
     auto* laser = param(*dev, "/controls/depth/laser_power");
     REQUIRE(laser);
     laser->push_value(240);
-    auto* near = param(*dev, "/controls/render/near");
-    REQUIRE(near);
-    near->push_value(0.6f);
+    auto* near1 = param(*dev, "/controls/render/near");
+    REQUIRE(near1);
+    near1->push_value(0.6f);
 
     // The record reaches the document's own copy of the settings.
     const auto saved = [&] {
