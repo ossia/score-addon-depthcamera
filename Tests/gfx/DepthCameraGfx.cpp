@@ -374,6 +374,8 @@ TEST_CASE("Positions and the mesh match the CPU unprojection", "[depthcam][gfx]"
   s.mesh = true;
   s.params = [](RenderParams& p) { p.edge_cull = 0.05f; };
   const auto r = render(backend, s);
+  if(const char* why = compute_shader_skip_reason(backend))
+    SKIP(why);
   SKIP_OR_REQUIRE(r);
   REQUIRE(r.vertexCount == W * H);
   REQUIRE(r.vertices.size() >= std::size_t(W * H * 12));
@@ -509,6 +511,8 @@ TEST_CASE("The Depth to positions preset agrees with the device", "[depthcam][gf
   s.probes = {{DepthStreamNode::PositionsOut, 0}, {DepthStreamNode::PositionsOut, 1},
               {DepthStreamNode::PositionsOut, 2}, {DepthStreamNode::PositionsOut, 3}};
   const auto r = render(backend, s);
+  if(const char* why = compute_shader_skip_reason(backend))
+    SKIP(why);
   SKIP_OR_REQUIRE(r);
   REQUIRE(r.floats.size() == 8);
   double worst = 0;
