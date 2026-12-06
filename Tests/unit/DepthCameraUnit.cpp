@@ -50,8 +50,8 @@ QCoreApplication& app()
   static int argc = 1;
   static char name[] = "depthcam_unit";
   static char* argv[] = {name, nullptr};
-  static QCoreApplication a{argc, argv};
-  return a;
+  static auto* a = new QCoreApplication{argc, argv};
+  return *a;
 }
 
 void pump()
