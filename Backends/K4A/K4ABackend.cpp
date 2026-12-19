@@ -37,6 +37,23 @@
 
 namespace
 {
+#if defined(_WIN32)
+/// resource_dir, and every path built from it, is UTF-8 (BackendRegistry passes
+/// QString::toUtf8()): Windows takes it as UTF-16. The ANSI functions would read
+/// it in the ANSI code page, which cannot spell most non-ASCII folder names.
+std::wstring widen(const std::string& s)
+{
+  std::wstring w;
+  if(!s.empty())
+  {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    w.resize(n);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+  }
+  return w;
+}
+#endif
+
 std::string g_last_error;
 std::mutex g_error_mutex;
 
@@ -152,7 +169,7 @@ bool load_k4a(K4AApi& api, const char* resource_dir)
   for(const auto& c : candidates)
   {
 #if defined(_WIN32)
-    api.lib = LoadLibraryA(c.c_str());
+    api.lib = LoadLibraryW(widen(c).c_str());
 #else
     api.lib = dlopen(c.c_str(), RTLD_LAZY | RTLD_LOCAL);
 #endif
