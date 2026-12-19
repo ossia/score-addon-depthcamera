@@ -44,6 +44,23 @@ turn the backend off with -DSCORE_DEPTHCAM_BUILD_OAK=OFF."
 
 namespace
 {
+#if defined(_WIN32)
+/// resource_dir, and every path built from it, is UTF-8 (BackendRegistry passes
+/// QString::toUtf8()): Windows takes it as UTF-16. The ANSI functions would read
+/// it in the ANSI code page, which cannot spell most non-ASCII folder names.
+std::wstring widen(const std::string& s)
+{
+  std::wstring w;
+  if(!s.empty())
+  {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    w.resize(n);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+  }
+  return w;
+}
+#endif
+
 std::string g_last_error;
 std::mutex g_error_mutex;
 
@@ -77,7 +94,7 @@ std::vector<depthcam_device*> g_open_devices;
 void set_env(const char* name, const std::string& value)
 {
 #if defined(_WIN32)
-  _putenv_s(name, value.c_str());
+  _wputenv_s(widen(name).c_str(), widen(value).c_str());
 #else
   ::setenv(name, value.c_str(), 1);
 #endif
@@ -88,7 +105,7 @@ bool is_directory(const std::string& path)
   if(path.empty())
     return false;
 #if defined(_WIN32)
-  const DWORD a = GetFileAttributesA(path.c_str());
+  const DWORD a = GetFileAttributesW(widen(path).c_str());
   return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 #else
   return PointCloud::isDirectory(path);
@@ -868,8 +885,8 @@ int backend_init(const char* resource_dir)
     if(resource_dir && *resource_dir)
     {
       const std::string dll = std::string{resource_dir} + "\\pointcloud.dll";
-      if(!GetModuleHandleA("pointcloud.dll")
-         && !LoadLibraryExA(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))
+      if(!GetModuleHandleW(L"pointcloud.dll")
+         && !LoadLibraryExW(widen(dll).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))
       {
         set_error(
             "could not load pointcloud.dll from the package directory (error "

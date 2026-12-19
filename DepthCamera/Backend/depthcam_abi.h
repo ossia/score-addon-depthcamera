@@ -414,7 +414,7 @@ typedef struct depthcam_backend_v1
   /**
    * @param resource_dir the backend's own package directory, for SDKs that load
    *        auxiliary blobs at runtime (the OrbbecSDK's extensions/ tree, k4a's
-   *        depth engine). May be NULL.
+   *        depth engine), in UTF-8 on every platform. May be NULL.
    * @return non-zero on success.
    */
   int (*init)(const char* resource_dir);
