@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -61,8 +62,11 @@ void set_error(const std::string& e)
 
 const char* backend_last_error()
 {
+  // A copy: another thread may reassign the original as soon as the lock goes.
+  thread_local std::string copy;
   std::lock_guard lock{g_error_mutex};
-  return g_last_error.empty() ? nullptr : g_last_error.c_str();
+  copy = g_last_error;
+  return copy.empty() ? nullptr : copy.c_str();
 }
 
 /// Only if the user has not already said otherwise: an explicit
@@ -815,6 +819,8 @@ struct depthcam_device
   };
   std::mutex sink_mutex;
   Sink sink;
+  /// Shared during a delivery; backend_stop takes it to wait for them.
+  std::shared_mutex delivery;
 
   Sink currentSink()
   {
@@ -916,6 +922,7 @@ void depthcam_device::emitImage(
   if(!(demand.load(std::memory_order_relaxed) & stream))
     return;
 
+  std::shared_lock delivering{delivery};
   const auto out_sink = currentSink();
   if(!out_sink.cb || !f)
     return;
@@ -953,6 +960,7 @@ void depthcam_device::emitPointCloud(const std::shared_ptr<dai::PointCloudData>&
   if(!(demand.load(std::memory_order_relaxed) & DEPTHCAM_STREAM_POINTCLOUD))
     return;
 
+  std::shared_lock delivering{delivery};
   const auto out_sink = currentSink();
   if(!out_sink.cb || !pc)
     return;
@@ -1034,6 +1042,7 @@ void depthcam_device::emitPointCloud(const std::shared_ptr<dai::PointCloudData>&
 
 void depthcam_device::emitImu(const std::shared_ptr<dai::IMUData>& imu)
 {
+  std::shared_lock delivering{delivery};
   const auto out_sink = currentSink();
   if(!out_sink.cb || !imu)
     return;
@@ -1741,6 +1750,7 @@ void backend_stop(depthcam_device* dev)
   if(!dev)
     return;
   dev->running.store(false, std::memory_order_release);
+  std::unique_lock wait{dev->delivery};
 }
 
 int backend_list_controls(depthcam_device* dev, depthcam_control_cb cb, void* user)
@@ -2232,6 +2242,8 @@ int backend_get_details(depthcam_device* dev, depthcam_device_details* out)
   // Nothing depthai says gives the measuring range of the depth mode.
   r.depth_min_m = 0.f;
   r.depth_max_m = 0.f;
+  // See backend_stop.
+  r.flags = DEPTHCAM_DETAILS_CANNOT_RESTART;
   std::memcpy(out, &r, std::min<std::size_t>(out->struct_size, sizeof(r)));
   return 1;
 }

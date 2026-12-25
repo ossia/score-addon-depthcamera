@@ -31,6 +31,12 @@ public:
       m_stream->addConsumer(m_stream->m_rgb, -1);
   }
 
+  void process(score::gfx::Message&& msg) override
+  {
+    score::gfx::CameraNode::process(std::move(msg));
+    InputStream::checkHealth(m_stream);
+  }
+
   void renderedNodesChanged() override
   {
     score::gfx::CameraNode::renderedNodesChanged();

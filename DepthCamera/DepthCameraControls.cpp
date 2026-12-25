@@ -12,6 +12,9 @@
 
 #include <QDebug>
 
+#include <charconv>
+#include <thread>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -177,6 +180,16 @@ resolve_group(ossia::net::node_base& root, std::string_view id, std::string& lea
       return nullptr;
     cur = next;
   }
+}
+
+/// The addresses add-on 2.0 gave to what is now <group>/auto_...: documents
+/// refer to them.
+std::string legacyLeaf(const depthcam_backend_v1& b, std::string_view leaf)
+{
+  if(b.name && std::string_view{b.name} == "realsense"
+     && (leaf == "auto_exposure" || leaf == "auto_white_balance"))
+    return "enable_" + std::string{leaf};
+  return {};
 }
 
 /// The host-side controls, in the order they are published.
@@ -348,7 +361,13 @@ ControlTree::ControlTree(
   applySaved(saved);
   post({.kind = Request::Gate});
   if(m_stream)
+  {
     m_stream->setStartGate(m_replayed);
+    if(m_onRestarted)
+      m_stream->setRestartedCallback([this] {
+        ossia::qt::run_async(&m_context, [this] { m_onRestarted(); });
+      });
+  }
   refresh();
 }
 
@@ -357,6 +376,8 @@ ControlTree::~ControlTree()
   // Nothing may call back into a tree that is going away.
   if(m_backend.set_control_changed_callback)
     m_backend.set_control_changed_callback(&m_device, nullptr, nullptr);
+  if(m_stream && m_onRestarted)
+    m_stream->setRestartedCallback({});
 
   // The worker first, and joined, not just signalled: it reads through
   // m_backend at a device that is closed as soon as this returns.
@@ -517,6 +538,18 @@ void ControlTree::buildBackendControls(ossia::net::node_base& root)
         break;
     }
 
+    if(const auto old = legacyLeaf(m_backend, leaf); !old.empty())
+      if(auto* oldNode = group->create_child(old))
+        if(auto* p = oldNode->create_parameter(param->get_value_type()))
+        {
+          p->set_domain(param->get_domain());
+          p->set_access(param->get_access());
+          p->set_value_quiet(param->value());
+          ossia::net::set_description(*oldNode, "Old name of " + leaf);
+          ossia::net::set_hidden(*oldNode, true);
+          e->legacy = p;
+        }
+
     m_descs.push_back(std::move(d));
     e->desc = int(m_descs.size()) - 1;
     m_entries.push_back(std::move(e));
@@ -603,7 +636,7 @@ void ControlTree::buildActions(ossia::net::node_base& root)
 int ControlTree::indexOf(const ossia::net::parameter_base& param) noexcept
 {
   for(std::size_t i = 0; i < m_entries.size(); i++)
-    if(m_entries[i]->param == &param)
+    if(m_entries[i]->param == &param || m_entries[i]->legacy == &param)
       return int(i);
   return -1;
 }
@@ -613,6 +646,25 @@ int ControlTree::indexOf(std::string_view id) const noexcept
   for(std::size_t i = 0; i < m_entries.size(); i++)
     if(m_entries[i]->id == id)
       return int(i);
+  return -1;
+}
+
+int ControlTree::indexOfSaved(std::string& id) const noexcept
+{
+  if(const int i = indexOf(id); i >= 0)
+    return i;
+  // The RealSense backend published color/enable_auto_exposure until it was
+  // named like the other backends' color/auto_exposure.
+  if(const auto p = id.find("/enable_auto_"); p != std::string::npos)
+  {
+    std::string renamed = id;
+    renamed.erase(p + 1, 7);
+    if(const int i = indexOf(renamed); i >= 0)
+    {
+      id = std::move(renamed);
+      return i;
+    }
+  }
   return -1;
 }
 
@@ -630,15 +682,16 @@ ossia::net::parameter_base* ControlTree::parameter(std::string_view id) const no
 
 void ControlTree::applySaved(const ControlValues& saved)
 {
-  for(const auto& s : saved)
+  for(auto s : saved)
   {
     if(s.value.empty())
       continue;
-    const auto id = s.id.toStdString();
-    const int idx = indexOf(id);
+    auto id = s.id.toStdString();
+    const int idx = indexOfSaved(id);
     if(idx < 0)
       continue; // a control this camera does not have, or no longer has
     auto& e = *m_entries[std::size_t(idx)];
+    s.id = QString::fromStdString(id);
 
     {
       std::lock_guard l{m_store_lock};
@@ -736,17 +789,45 @@ void ControlTree::writeOne(
   // A depth mode or a resolution takes effect on a restart only. Stopping and
   // starting from here keeps the GUI thread out of it, which matters for a
   // camera whose pipeline takes a second to come back.
-  const bool restart = (e.flags & DEPTHCAM_CONTROL_REQUIRES_RESTART) && m_stream
-                       && m_stream->running();
-  if(restart)
-    m_stream->stop();
-  m_backend.set_control(&m_device, e.id.c_str(), value);
-  if(restart)
+  std::optional<uint64_t> paused;
+  if((e.flags & DEPTHCAM_CONTROL_REQUIRES_RESTART) && m_stream)
+    paused = m_stream->pause();
+  // librealsense refuses a write while the USB device is changing power state
+  // ("failed to set power state"); it goes through a moment later. The waits
+  // are bounded per refusing spell, not per write, as a whole saved record can
+  // be refused at once while start() waits for it.
+  bool written = false;
+  std::string err;
+  for(int attempt = 0; attempt < 4; attempt++)
   {
-    m_stream->start();
-    if(m_onRestarted)
-      ossia::qt::run_async(&m_context, [this] { m_onRestarted(); });
+    written = m_backend.set_control(&m_device, e.id.c_str(), value);
+    if(written)
+      break;
+    const char* le = m_backend.last_error ? m_backend.last_error() : nullptr;
+    err = le ? le : "";
+    if(err.find("power state") == std::string::npos)
+      break;
+    const auto now = std::chrono::steady_clock::now();
+    if(now - m_lastPowerRefusal > std::chrono::seconds(5))
+      m_powerRetryUntil = now + std::chrono::seconds(2);
+    m_lastPowerRefusal = now;
+    if(attempt == 3 || now >= m_powerRetryUntil)
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150 * (attempt + 1)));
   }
+  if(written)
+  {
+    m_lastPowerRefusal = {};
+    e.refusal.reset();
+  }
+  else if(e.refusal != err)
+  {
+    qWarning() << "[depthcam] the camera refused" << e.id.c_str() << "=" << value << ":"
+               << (err.empty() ? "no reason given" : err.c_str());
+    e.refusal = err;
+  }
+  if(paused && m_stream->resume(*paused) && m_onRestarted)
+    ossia::qt::run_async(&m_context, [this] { m_onRestarted(); });
 
   // Read back what the camera settled on rather than trusting the write:
   // ranges are quantised (an Orbbec white balance snaps to 100K steps) and some
@@ -1046,6 +1127,10 @@ bool ControlTree::write(const ossia::net::parameter_base& param, const ossia::va
 
   const auto& c = m_descs[std::size_t(e.desc)].c.base;
 
+  // The other address of the control, or the label of a number given as text,
+  // is still to be shown.
+  bool shown = !e.legacy;
+
   double raw{};
   switch(e.kind)
   {
@@ -1067,9 +1152,25 @@ bool ControlTree::write(const ossia::net::parameter_base& param, const ossia::va
           for(int i = 0; i < c.enum_count && found < 0; i++)
             if(c.enum_labels[i] && *s == c.enum_labels[i])
               found = i;
-          if(found < 0)
+          if(found >= 0)
+          {
+            raw = c.min + found * (c.step > 0 ? c.step : 1);
+            break;
+          }
+          // The parameter is a string, so a number written to it arrives as
+          // its text: "0" is the raw value 0, not an unknown label.
+          const int step = c.step > 0 ? int(c.step) : 1;
+          const int lo = int(c.min), hi = lo + (c.enum_count - 1) * step;
+          int num{};
+          const auto [end, ec] = std::from_chars(s->data(), s->data() + s->size(), num);
+          if(s->empty() || ec != std::errc{} || end != s->data() + s->size() || num < lo
+             || num > hi || (num - lo) % step != 0)
+          {
+            qWarning() << "[depthcam] unknown value" << s->c_str() << "for" << c.name;
             return false;
-          raw = c.min + found * (c.step > 0 ? c.step : 1);
+          }
+          raw = num;
+          shown = false;
           break;
         }
       }
@@ -1094,6 +1195,12 @@ bool ControlTree::write(const ossia::net::parameter_base& param, const ossia::va
   // poor way to open a document.
   if(e.kind != DEPTHCAM_CONTROL_ACTION)
     record(e.id, {raw});
+
+  if(!shown)
+  {
+    e.has_last = false;
+    return true;
+  }
 
   // The tree now shows what was asked for. If the camera clamps or rounds it,
   // the worker's read-back corrects it -- which cannot be done here, because
@@ -1128,7 +1235,10 @@ void ControlTree::setInactive(Entry& e, bool inactive)
     return;
   e.inactive.store(inactive);
   // V4L2's rule: an inactive control is shown read-only.
-  e.param->set_access(inactive ? ossia::access_mode::GET : access_for(e.access));
+  const auto access = inactive ? ossia::access_mode::GET : access_for(e.access);
+  e.param->set_access(access);
+  if(e.legacy)
+    e.legacy->set_access(access);
 }
 
 void ControlTree::publish(Entry& e, double v)
@@ -1157,6 +1267,8 @@ void ControlTree::publish(Entry& e, double v)
   {
     case DEPTHCAM_CONTROL_BOOL:
       e.param->set_value(ossia::value{v != 0.});
+      if(e.legacy)
+        e.legacy->set_value(ossia::value{v != 0.});
       break;
     case DEPTHCAM_CONTROL_FLOAT:
       e.param->set_value(ossia::value{float(v)});

@@ -384,6 +384,295 @@ TEST_CASE("Planar frames with a padded stride lay out every plane", "[depthcam][
   r.stream->addConsumer(r.stream->m_rgb, -1);
 }
 
+namespace
+{
+/// The synthetic camera, refusing to start or falling back on request, able to
+/// withhold streams however much they are demanded, and keeping what start()
+/// was given so that a test can deliver a frame of its own.
+struct Flaky
+{
+  std::atomic<bool> cannot_restart{false};
+  std::atomic<bool> on_defaults{false};
+  std::atomic<depthcam_frame_cb> cb{};
+  std::atomic<void*> user{};
+  std::atomic<int> refuse{0};
+  std::atomic<int> fallback{0};
+  std::atomic<int> calls{0};
+  std::atomic<uint32_t> withhold{0};
+};
+Flaky& flaky()
+{
+  static Flaky f;
+  return f;
+}
+std::string& flakyError()
+{
+  thread_local std::string e;
+  return e;
+}
+const depthcam_backend_v1* flakyBackend()
+{
+  static const depthcam_backend_v1 t = [] {
+    auto t = *syn::backend();
+    t.start = [](depthcam_device* d, depthcam_frame_cb cb, void* u) -> int {
+      auto& f = flaky();
+      f.calls++;
+      f.cb = cb;
+      f.user = u;
+      f.on_defaults = false;
+      flakyError().clear();
+      if(f.refuse > 0)
+      {
+        f.refuse--;
+        flakyError() = "failed to set power state";
+        return 0;
+      }
+      if(!syn::backend()->start(d, cb, u))
+        return 0;
+      if(f.fallback > 0)
+      {
+        f.fallback--;
+        f.on_defaults = true;
+      }
+      // What a backend says here after a good start decides nothing.
+      flakyError() = "falling back";
+      return 1;
+    };
+    t.get_details = [](depthcam_device* d, depthcam_device_details* out) -> int {
+      if(!syn::backend()->get_details(d, out))
+        return 0;
+      if(flaky().cannot_restart)
+        out->flags |= DEPTHCAM_DETAILS_CANNOT_RESTART;
+      if(flaky().on_defaults)
+        out->flags |= DEPTHCAM_DETAILS_STARTED_ON_DEFAULTS;
+      return 1;
+    };
+    t.last_error = []() -> const char* {
+      return flakyError().empty() ? nullptr : flakyError().c_str();
+    };
+    t.set_stream_demand = [](depthcam_device* d, uint32_t s) {
+      syn::backend()->set_stream_demand(d, s & ~flaky().withhold.load());
+    };
+    return t;
+  }();
+  return &t;
+}
+
+std::shared_ptr<InputStream> flakyStream(DepthCameraSettings s)
+{
+  s.device = "synthetic:clock=manual";
+  auto st = std::make_shared<InputStream>(flakyBackend(), s.device, s);
+  st->addConsumer(st->m_depth, 1);
+  return st;
+}
+
+/// Counts the starts made off the calling thread. running() is already true
+/// while such an attempt is still under way.
+struct Restarts
+{
+  std::shared_ptr<InputStream> stream;
+  std::atomic<int> count{0};
+  explicit Restarts(std::shared_ptr<InputStream> s)
+      : stream{std::move(s)}
+  {
+    stream->setRestartedCallback([this] { count++; });
+  }
+  ~Restarts() { stream->setRestartedCallback({}); }
+};
+
+template <typename F>
+bool waitFor(F f, std::chrono::milliseconds timeout)
+{
+  const auto end = std::chrono::steady_clock::now() + timeout;
+  while(!f())
+  {
+    if(std::chrono::steady_clock::now() > end)
+      return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return true;
+}
+}
+
+TEST_CASE("A camera refusing to start is retried off the calling thread", "[depthcam][stream]")
+{
+  auto st = flakyStream(settingsFor({}));
+  flaky().calls = 0;
+  flaky().refuse = 2;
+  Restarts restarts{st};
+  CHECK_FALSE(st->start());
+  CHECK(flaky().calls == 1);
+  CHECK(waitFor([&] { return restarts.count == 1; }, std::chrono::seconds(10)));
+  CHECK(st->running());
+  CHECK(flaky().calls == 3);
+  st->close();
+}
+
+TEST_CASE("Stopping cancels the retries", "[depthcam][stream]")
+{
+  auto st = flakyStream(settingsFor({}));
+  flaky().calls = 0;
+  flaky().refuse = 100;
+  CHECK_FALSE(st->start());
+  st->stop();
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  CHECK(flaky().calls == 1);
+  CHECK_FALSE(st->running());
+
+  // And closing does not wait for them: all of them take more than 8 s.
+  CHECK_FALSE(st->start());
+  const auto t0 = std::chrono::steady_clock::now();
+  st->close();
+  CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4));
+  CHECK(flaky().calls < 8);
+  CHECK_FALSE(st->start());
+  flaky().refuse = 0;
+}
+
+TEST_CASE("A camera falling back twice is not accepted", "[depthcam][stream]")
+{
+  auto st = flakyStream(settingsFor({}));
+  flaky().calls = 0;
+  flaky().fallback = 2;
+  Restarts restarts{st};
+  CHECK_FALSE(st->start());
+  CHECK(waitFor([&] { return restarts.count == 1; }, std::chrono::seconds(10)));
+  CHECK(st->running());
+  CHECK(flaky().calls == 3);
+  st->close();
+}
+
+TEST_CASE("A frame that comes when it is not wanted is given back", "[depthcam][stream]")
+{
+  auto st = flakyStream(settingsFor({}));
+  REQUIRE(st->start());
+  static std::atomic<int> released;
+  released = 0;
+  const uint16_t px[4]{};
+  depthcam_frame f{};
+  f.stream = DEPTHCAM_STREAM_DEPTH;
+  f.format = DEPTHCAM_FMT_GRAY16;
+  f.width = f.height = 2;
+  f.stride = 4;
+  f.bytes = sizeof(px);
+  f.release = [](void*) { released++; };
+
+  // No data.
+  flaky().cb.load()(&f, flaky().user);
+  CHECK(released == 1);
+
+  // During a stop.
+  f.data = px;
+  st->stop();
+  flaky().cb.load()(&f, flaky().user);
+  CHECK(released == 2);
+  st->close();
+}
+
+TEST_CASE("A stop during a pause stays", "[depthcam][stream]")
+{
+  auto st = flakyStream(settingsFor({}));
+  CHECK_FALSE(st->pause());
+  REQUIRE(st->start());
+
+  auto ticket = st->pause();
+  REQUIRE(ticket);
+  CHECK_FALSE(st->running());
+  CHECK(st->resume(*ticket));
+  CHECK(st->running());
+
+  ticket = st->pause();
+  REQUIRE(ticket);
+  st->stop();
+  CHECK_FALSE(st->resume(*ticket));
+  CHECK_FALSE(st->running());
+  st->close();
+}
+
+TEST_CASE("A stream that never comes restarts the camera, once demanded long enough", "[depthcam][stream]")
+{
+  auto s = settingsFor({});
+  s.ir = true;
+  auto st = flakyStream(s);
+  flaky().withhold = DEPTHCAM_STREAM_IR;
+  auto& c = syn::counters();
+  Restarts restarts{st};
+  REQUIRE(st->start());
+  const auto starts0 = c.starts.load();
+
+  const auto runFor = [&](std::chrono::milliseconds d, bool check = true) {
+    const auto end = std::chrono::steady_clock::now() + d;
+    while(std::chrono::steady_clock::now() < end)
+    {
+      syn::step(st->device(), 1);
+      st->m_depth.queue.drain();
+      if(check)
+        InputStream::checkHealth(st);
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  };
+
+  // Nobody draws the infrared: nothing is missing.
+  runFor(std::chrono::milliseconds(3200));
+  CHECK(c.starts.load() == starts0);
+
+  // Drawn from now on: it gets the same 3 s as at start.
+  st->addConsumer(st->m_ir, 1);
+  runFor(std::chrono::milliseconds(1500));
+  CHECK(c.starts.load() == starts0);
+  CHECK(st->running());
+
+  runFor(std::chrono::milliseconds(1700));
+  CHECK(waitFor([&] { return restarts.count == 1; }, std::chrono::seconds(10)));
+  CHECK(c.starts.load() == starts0 + 1);
+  CHECK(st->running());
+
+  // It comes back, and is left alone.
+  flaky().withhold = 0;
+  st->addConsumer(st->m_ir, -1);
+  st->addConsumer(st->m_ir, 1);
+  st->m_ir.queue.drain();
+  runFor(std::chrono::milliseconds(300));
+  CHECK(st->m_ir.last_frame_ms > 0);
+  CHECK(st->m_ir.queue.size() > 0);
+
+  // It freezes after having delivered. A stop while the restart is under way
+  // is the user's, and stays.
+  flaky().withhold = DEPTHCAM_STREAM_IR;
+  syn::backend()->set_stream_demand(
+      st->device(), st->demand() & ~uint32_t(DEPTHCAM_STREAM_IR));
+  runFor(std::chrono::milliseconds(150), false); // what was under way
+  const auto frozen = st->m_ir.last_frame_ms.load();
+  runFor(std::chrono::milliseconds(3200), false);
+  CHECK(st->m_ir.last_frame_ms == frozen);
+  const auto starts1 = c.starts.load();
+  CHECK(starts1 == starts0 + 1);
+  InputStream::checkHealth(st);
+  st->stop();
+  std::this_thread::sleep_for(std::chrono::milliseconds(900));
+  CHECK_FALSE(st->running());
+  CHECK(c.starts.load() == starts1);
+
+  // A backend that only pauses is not interrupted for nothing.
+  flaky().cannot_restart = true;
+  {
+    auto s2 = flakyStream(s);
+    s2->addConsumer(s2->m_ir, 1);
+    REQUIRE(s2->start());
+    std::swap(st, s2);
+    runFor(std::chrono::milliseconds(3400));
+    std::swap(st, s2);
+    CHECK(s2->running());
+    CHECK(c.starts.load() == starts1 + 1);
+    s2->close();
+  }
+  flaky().cannot_restart = false;
+
+  st->addConsumer(st->m_ir, -1);
+  flaky().withhold = 0;
+  st->close();
+}
+
 // --- calibration -----------------------------------------------------------------
 
 TEST_CASE("Calibration is read from the camera", "[depthcam][calibration]")
@@ -651,12 +940,14 @@ struct ControlRig : Rig
   std::vector<ControlTree::ControlValues> stores;
   int restarts{};
 
-  explicit ControlRig(ControlTree::ControlValues saved = {})
+  explicit ControlRig(
+      ControlTree::ControlValues saved = {},
+      const depthcam_backend_v1& backend = *syn::backend())
       : Rig{"synthetic:clock=manual"}
   {
     app();
     tree = std::make_unique<ControlTree>(
-        *syn::backend(), *stream->device(), stream, dev, dev.get_root_node(), params,
+        backend, *stream->device(), stream, dev, dev.get_root_node(), params,
         std::move(saved), [this](const auto& v) { stores.push_back(v); },
         [this] { restarts++; });
     settle();
@@ -884,6 +1175,66 @@ TEST_CASE("Store and reset", "[depthcam][controls]")
 }
 
 // --- ABI versions ---------------------------------------------------------------------
+
+TEST_CASE("Settings saved under the old RealSense names still apply", "[depthcam][controls]")
+{
+  ControlRig r{ControlTree::ControlValues{
+      {QStringLiteral("color/enable_auto_exposure"), {0.}},
+      {QStringLiteral("color/exposure"), {1500.}}}};
+  REQUIRE(r.tree->replayed().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  r.settle();
+  CHECK(r.cam("color/auto_exposure") == 0.);
+  CHECK(r.cam("color/exposure") == 1500.);
+  const auto stored = r.tree->stored();
+  REQUIRE(stored.size() == 2);
+  CHECK(stored[0].id == "color/auto_exposure");
+}
+
+TEST_CASE("The old RealSense addresses still work", "[depthcam][controls]")
+{
+  auto realsense = *syn::backend();
+  realsense.name = "realsense";
+  ControlRig r{{}, realsense};
+  auto& root = r.dev.get_root_node();
+  auto* old = param(root, "/controls/color/enable_auto_exposure");
+  REQUIRE(old);
+  CHECK(ossia::net::get_hidden(old->get_node()));
+  auto& now = r.p("color/auto_exposure");
+
+  old->set_value_quiet(false);
+  REQUIRE(r.tree->write(*old, false));
+  r.settle();
+  CHECK(r.cam("color/auto_exposure") == 0.);
+  CHECK(ossia::convert<bool>(now.value()) == false);
+  CHECK(r.p("color/exposure").get_access() == ossia::access_mode::BI);
+
+  r.write("color/auto_exposure", true);
+  CHECK(r.cam("color/auto_exposure") == 1.);
+  CHECK(ossia::convert<bool>(old->value()) == true);
+  // Saved once, under the current name.
+  const auto stored = r.tree->stored();
+  REQUIRE(stored.size() == 1);
+  CHECK(stored[0].id == "color/auto_exposure");
+
+  // Only where that name was released.
+  ControlRig other;
+  CHECK_FALSE(param(other.dev.get_root_node(), "/controls/color/enable_auto_exposure"));
+}
+
+TEST_CASE("An enum given a number as text takes only a value it has", "[depthcam][controls]")
+{
+  ControlRig r;
+  r.write("device/preset", std::string{"2"});
+  CHECK(r.cam("device/preset") == 2.);
+  CHECK(ossia::convert<std::string>(r.p("device/preset").value()) == "High density");
+  for(auto bad : {"nan", "inf", "1.5", "0x1", " 1", "3", "-1", ""})
+  {
+    CAPTURE(bad);
+    CHECK_FALSE(r.tree->write(r.p("device/preset"), std::string{bad}));
+  }
+  r.settle();
+  CHECK(r.cam("device/preset") == 2.);
+}
 
 TEST_CASE("An ABI 3 table is copied without reading past its end", "[depthcam][abi]")
 {

@@ -41,19 +41,23 @@ std::string strip_vendor(std::string name, std::string_view prefix)
     name.erase(0, prefix.size());
   return name;
 }
-std::string g_last_error;
-std::mutex g_error_mutex;
+/// Per thread: the host reads it right after the call that failed, and must
+/// neither see another thread's failure nor read a string being reassigned.
+thread_local std::string t_last_error;
 
 void set_error(const std::string& e)
 {
-  std::lock_guard lock{g_error_mutex};
-  g_last_error = e;
+  t_last_error = e;
+}
+
+void clear_error() noexcept
+{
+  t_last_error.clear();
 }
 
 const char* backend_last_error()
 {
-  std::lock_guard lock{g_error_mutex};
-  return g_last_error.empty() ? nullptr : g_last_error.c_str();
+  return t_last_error.empty() ? nullptr : t_last_error.c_str();
 }
 
 std::unique_ptr<rs2::context> g_context;
@@ -167,6 +171,8 @@ std::string option_slug(rs2_option opt)
   for(auto& c : n)
     c = (c == ' ' || c == '-' || c == '/') ? '_'
                                            : char(std::tolower((unsigned char)c));
+  if(n.starts_with("enable_auto_"))
+    n.erase(0, 7);
   return n;
 }
 
@@ -436,6 +442,7 @@ struct depthcam_device
   bool color_pointcloud{};
   bool want_imu{};
   std::atomic_bool running{};
+  std::atomic_bool started_on_defaults{};
   float depth_scale_mm{1.f};
 
   depthcam_frame_cb on_frame{};
@@ -863,6 +870,15 @@ ControlEntry* depthcam_device::findControl(const char* id)
   for(auto& e : controls)
     if(e.path == id)
       return &e;
+  std::string_view v{id};
+  if(auto p = v.find("/enable_auto_"); p != std::string_view::npos)
+  {
+    std::string legacy{v};
+    legacy.erase(p + 1, 7);
+    for(auto& e : controls)
+      if(e.path == legacy)
+        return &e;
+  }
   return nullptr;
 }
 
@@ -1319,6 +1335,7 @@ int backend_list_controls2(depthcam_device* dev, depthcam_control2_cb cb, void* 
 
 int backend_get_control(depthcam_device* dev, const char* id, double* out)
 {
+  clear_error();
   if(!dev || !out)
     return 0;
   std::lock_guard lock{dev->control_lock};
@@ -1348,6 +1365,7 @@ int backend_get_control(depthcam_device* dev, const char* id, double* out)
 
 int backend_set_control(depthcam_device* dev, const char* id, double value)
 {
+  clear_error();
   if(!dev)
     return 0;
   std::lock_guard lock{dev->control_lock};
@@ -1535,6 +1553,8 @@ int backend_get_details(depthcam_device* dev, depthcam_device_details* out)
   r.hardware_rev = "";
   r.depth_min_m = 0.f;
   r.depth_max_m = 0.f;
+  if(dev->started_on_defaults.load(std::memory_order_acquire))
+    r.flags |= DEPTHCAM_DETAILS_STARTED_ON_DEFAULTS;
   std::memcpy(out, &r, std::min<size_t>(out->struct_size, sizeof(r)));
   return 1;
 }
@@ -1698,6 +1718,7 @@ void backend_set_stream_demand(depthcam_device* dev, uint32_t streams)
 
 depthcam_device* backend_open(const char* uri, const depthcam_open_config* config)
 {
+  clear_error();
   if(!g_context || !config)
     return nullptr;
 
@@ -1872,6 +1893,7 @@ void backend_close(depthcam_device* dev)
 
 int backend_start(depthcam_device* dev, depthcam_frame_cb on_frame, void* user)
 {
+  clear_error();
   if(!dev)
     return 0;
   if(dev->running.load(std::memory_order_acquire))
@@ -1886,8 +1908,10 @@ int backend_start(depthcam_device* dev, depthcam_frame_cb on_frame, void* user)
     dev->delivered_color = {};
     dev->delivered_ir = {};
   }
+  dev->started_on_defaults.store(false, std::memory_order_release);
   dev->running.store(true, std::memory_order_release);
 
+  std::string fallback_reason;
   const auto callback = [dev](const rs2::frame& f) {
     try
     {
@@ -1916,19 +1940,65 @@ int backend_start(depthcam_device* dev, depthcam_frame_cb on_frame, void* user)
       // USB 2.1 offers colour only at 1080p@8 or 720p@15, and no 30fps colour
       // at all), so the defaults a USB3 camera would accept simply do not
       // exist. Let librealsense choose rather than failing outright.
-      set_error(
-          std::string{"requested stream configuration unavailable ("} + e.what()
-          + "); falling back to the camera's own defaults");
+      fallback_reason = std::string{"requested stream configuration unavailable ("}
+                        + e.what() + "); falling back to the camera's own defaults";
 
       rs2::config fallback;
       if(!dev->serial.empty())
         fallback.enable_device(dev->serial);
       profile = dev->pipeline.start(fallback, callback);
+      dev->started_on_defaults.store(true, std::memory_order_release);
     }
 
     {
       std::lock_guard l{dev->profile_lock};
       dev->profile = profile;
+    }
+
+    // Options written through the device handle enumerated at open are
+    // refused while the pipeline streams ("failed to set power state"): the
+    // pipeline powers its own instance of the device. The controls are moved
+    // to that instance's sensors, matched by name.
+    bool resubscribe = false;
+    try
+    {
+      std::lock_guard cl{dev->control_lock};
+      auto streaming = profile.get_device().query_sensors();
+      for(auto& e : dev->controls)
+      {
+        if(e.filter >= 0 || e.is_enable || !e.sensor)
+          continue;
+        const char* want = e.sensor.supports(RS2_CAMERA_INFO_NAME)
+                               ? e.sensor.get_info(RS2_CAMERA_INFO_NAME)
+                               : nullptr;
+        if(!want)
+          continue;
+        for(auto& s : streaming)
+          if(s.supports(RS2_CAMERA_INFO_NAME)
+             && std::strcmp(s.get_info(RS2_CAMERA_INFO_NAME), want) == 0)
+          {
+            e.sensor = s;
+            resubscribe = true;
+            break;
+          }
+      }
+      // The notifications were subscribed on the sensors just replaced.
+      resubscribe = resubscribe && dev->subscribed;
+      if(resubscribe)
+        dev->subscribed = false;
+    }
+    catch(...)
+    {
+    }
+    if(resubscribe)
+    {
+      try
+      {
+        dev->subscribeOptions();
+      }
+      catch(...)
+      {
+      }
     }
 
     // get_depth_scale() is metres per unit; the ABI wants millimetres per unit.
@@ -1942,6 +2012,9 @@ int backend_start(depthcam_device* dev, depthcam_frame_cb on_frame, void* user)
       dev->depth_scale_mm = 1.f;
     }
 
+    // Last: the option notifications may have reported something else.
+    if(!fallback_reason.empty())
+      set_error(fallback_reason);
     return 1;
   }
   catch(const rs2::error& e)
@@ -1982,7 +2055,39 @@ uint32_t backend_active_streams(depthcam_device* dev)
   // shows up.
   if(!dev->want_imu)
     streams &= ~uint32_t(DEPTHCAM_STREAM_IMU);
-  return streams;
+
+  // The camera's default configuration need not have every stream asked for.
+  std::lock_guard l{dev->profile_lock};
+  if(!dev->profile)
+    return streams;
+  try
+  {
+    uint32_t got = 0;
+    for(const auto& p : dev->profile.get_streams())
+      switch(p.stream_type())
+      {
+        case RS2_STREAM_COLOR:
+          got |= DEPTHCAM_STREAM_COLOR;
+          break;
+        case RS2_STREAM_INFRARED:
+          got |= DEPTHCAM_STREAM_IR;
+          break;
+        case RS2_STREAM_DEPTH:
+          got |= DEPTHCAM_STREAM_DEPTH | DEPTHCAM_STREAM_POINTCLOUD;
+          break;
+        case RS2_STREAM_ACCEL:
+        case RS2_STREAM_GYRO:
+          got |= DEPTHCAM_STREAM_IMU;
+          break;
+        default:
+          break;
+      }
+    return streams & got;
+  }
+  catch(...)
+  {
+    return streams;
+  }
 }
 
 const depthcam_backend_v1 g_backend{

@@ -219,6 +219,16 @@ typedef struct depthcam_extrinsics
   float translation[3];
 } depthcam_extrinsics;
 
+enum depthcam_details_flags
+{
+  /** stop() then start() only pauses the delivery: it cannot bring back a
+   * stream that no longer comes. */
+  DEPTHCAM_DETAILS_CANNOT_RESTART = 1u << 0,
+  /** The last start() did not get the configuration given to open() and
+   * streams the camera's default one. */
+  DEPTHCAM_DETAILS_STARTED_ON_DEFAULTS = 1u << 1,
+};
+
 /** What a camera says about itself once it is open. Strings valid until close. */
 typedef struct depthcam_device_details
 {
@@ -229,6 +239,9 @@ typedef struct depthcam_device_details
   const char* hardware_rev; /* may be empty */
   /* The range the current depth mode measures, metres. 0 if unknown. */
   float depth_min_m, depth_max_m;
+  /* depthcam_details_flags. Appended after ABI 4 was released: struct_size
+   * tells whether the other side knows it. */
+  uint32_t flags;
 } depthcam_device_details;
 
 /** One mode a stream can be opened in. */
